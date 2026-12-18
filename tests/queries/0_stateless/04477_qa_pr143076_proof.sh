@@ -12,20 +12,24 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 set -e
 
 DIR="${CLICKHOUSE_TEST_UNIQUE_NAME}"
+QUERY_ID_PREFIX="${CLICKHOUSE_DATABASE}-04477-${RANDOM}"
 trap 'rm -rf "${CLICKHOUSE_USER_FILES_UNIQUE:?}"' EXIT
 
-columns() { echo "arrayStringConcat(arrayMap(i -> concat('$1', i, ' Int32'), range(1, 3001)), ', ')"; }
+# 2000 `Int32` columns <prefix>0001 .. <prefix>2000. Names of equal length are the ones compared character by character.
+columns() { echo "arrayStringConcat(arrayMap(i -> concat('$1', leftPad(toString(i), 4, '0'), ' Int32'), range(1, 2001)), ', ')"; }
 
 $CLICKHOUSE_CLIENT -q "
-    INSERT INTO FUNCTION file('$DIR/f_{_partition_id}.arrow', 'Arrow') PARTITION BY C1
+    INSERT INTO FUNCTION file('$DIR/f_{_partition_id}.arrow', 'Arrow') PARTITION BY C0001
     SELECT * FROM format(CSV, $(columns C),
-        arrayStringConcat(arrayMap(k -> arrayStringConcat(arrayMap(i -> if(i = 1, k, i), range(1, 3001)), ','), range(1, 11)), '\n'))"
+        arrayStringConcat(arrayMap(k -> arrayStringConcat(arrayMap(i -> if(i = 1, k, i), range(1, 2001)), ','), range(1, 11)), '\n'))
+    SETTINGS engine_file_truncate_on_insert = 1"
 
+# The same read of the 10 files with the names spelled as in the files (exact) and lower-cased (folded), alternating.
 for run in 1 2 3; do
     for arm in exact folded; do
         prefix=C
         [ "$arm" = folded ] && prefix=c
-        $CLICKHOUSE_CLIENT --query_id "${CLICKHOUSE_DATABASE}-04476-${arm}-${run}" -q "
+        $CLICKHOUSE_CLIENT --query_id "${QUERY_ID_PREFIX}-${arm}-${run}" -q "
             SELECT sum(arraySum(array(*))), count() FROM file('$DIR/*.arrow', 'Arrow', $(columns $prefix))
             SETTINGS max_threads = 1, input_format_arrow_case_insensitive_column_matching = 1"
     done
@@ -33,8 +37,8 @@ done
 
 $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS query_log"
 
-# Minimum CPU time of each read. On a release build the folded read costs 8.5x the exact one when every name scans
-# all fields of the file, and about 1x with a hash lookup per name.
+# Interference only adds CPU time, so the minimum of the runs is the cost of a read. A scan of all fields per name makes the
+# folded read from 9.5x (release) to over 20x (TSan) as expensive as the exact one; a lookup per name makes it about 1x.
 $CLICKHOUSE_CLIENT -q "
     SELECT if(folded < 3 * exact, 'OK', format('The folded read took {}x the CPU time of the exact read', round(folded / exact, 1)))
     FROM
@@ -47,7 +51,7 @@ $CLICKHOUSE_CLIENT -q "
                 ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds'] AS cpu
             FROM system.query_log
             WHERE event_date >= yesterday() AND current_database = currentDatabase() AND type = 'QueryFinish'
-                AND startsWith(query_id, '${CLICKHOUSE_DATABASE}-04476-')
+                AND startsWith(query_id, '${QUERY_ID_PREFIX}-')
         )
         HAVING count() = 6
     )"
